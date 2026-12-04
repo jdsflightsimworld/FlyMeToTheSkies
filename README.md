@@ -1,6 +1,7 @@
 # FlyMeToTheSkies
 
-A small Windows app that reads your aircraft's position from **Microsoft Flight Simulator 2024** every second and serves it as a local HTTP API, so you can show where you are flying on a web page.
+A small Windows app that reads your aircraft's position from **Microsoft Flight Simulator 2024** every second and serves it as a local HTTP API, this app will provide real time information to https://flymetotheskies.com webpage, so once you connect the web to this application, you'll be able to see the real time position of your aircraft, along with other parameters such as the speed, altitude, etc.
+It also provides information to the webpage about waypoints, airways and procedures, so it can show your SimBrief route in the map.
 
 ![Icon](FlyMeToTheSkies/icon.png)
 
