@@ -21,7 +21,11 @@
       const data = await res.json();
       document.getElementById("raw").textContent = JSON.stringify(data, null, 2);
       document.getElementById("pos").textContent = data.valid
-        ? `Lat: ${data.latitude.toFixed(6)}  Lon: ${data.longitude.toFixed(6)}`
+        ? `${data.aircraft}  ` +
+          `Lat: ${data.latitude.toFixed(6)}  Lon: ${data.longitude.toFixed(6)}  ` +
+          `HDG: ${Math.round(data.heading)}°  ALT: ${Math.round(data.altitude)} ft  ` +
+          `IAS: ${Math.round(data.indicatedAirspeed)} kt  GS: ${Math.round(data.groundSpeed)} kt  ` +
+          `Flight time: ${data.flightTimeText}  Real time: ${data.realTimeText}`
         : (data.connected ? "Connected, no position yet" : "Simulator not connected");
     } catch (e) {
       document.getElementById("pos").textContent = "Cannot reach the API: " + e;

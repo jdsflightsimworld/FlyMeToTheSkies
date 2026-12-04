@@ -18,8 +18,14 @@
     <ClCompile Include="FlyMeToTheSkies.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="NavData.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="NavData.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="resource.h">
       <Filter>Header Files</Filter>
     </ClInclude>

@@ -13,6 +13,7 @@
 #include <atomic>
 
 #include "SimConnect.h"
+#include "NavData.h"
 #include "resource.h"
 
 #pragma comment(lib, "Ws2_32.lib")
@@ -28,7 +29,10 @@ shows it and publishes it as an HTTP API:
 
 	GET http://localhost:8080/api/position
 
-	{"connected":true,"valid":true,"latitude":40.471926,"longitude":-3.562640,"timestamp":1730800000}
+	{"connected":true,"valid":true,"latitude":40.471926,"longitude":-3.562640,...}
+
+It also serves waypoints, airways, SIDs, STARs and approaches from the simulator's
+navigation database (see NavData.h).
 
 Usage: FlyMeToTheSkies.exe [port]
 */
@@ -52,10 +56,14 @@ const UINT RECONNECT_INTERVAL_MS = 5000;
 const int IDC_STATUS = 101;
 const int IDC_COORDS = 102;
 const int IDC_MAPLINK = 103;
-const int IDC_API = 104;
 const int IDC_PORTLABEL = 105;
 const int IDC_PORTEDIT = 106;
 const int IDC_APPLYPORT = 107;
+const int IDC_ATTITUDE = 108;
+const int IDC_SPEEDS = 109;
+const int IDC_TIMES = 110;
+const int IDC_QUIT = 111;
+const int IDC_AIRCRAFT = 112;
 
 const UINT ID_TRAY_OPEN = 201;
 const UINT ID_TRAY_EXIT = 202;
@@ -64,33 +72,120 @@ const UINT ID_TRAY_EXIT = 202;
 const UINT WM_TASKBARCREATED = RegisterWindowMessageW(L"TaskbarCreated");
 
 HWND g_hWnd = NULL;
+HWND g_hAircraft = NULL;
 HWND g_hStatus = NULL;
 HWND g_hCoords = NULL;
+HWND g_hAttitude = NULL;
+HWND g_hSpeeds = NULL;
+HWND g_hTimes = NULL;
 HWND g_hMapLink = NULL;
 HFONT g_hFont = NULL;
 HFONT g_hBoldFont = NULL;
+HFONT g_hTitleFont = NULL;
 HICON g_hSmallIcon = NULL;
 bool g_InTray = false;
 
 #pragma pack(push, 1)
 
-struct sPosition
+// Same order as the SimConnect_AddToDataDefinition calls in ConnectToSim
+struct sAircraftData
 {
 	double latitude;
 	double longitude;
+	double altitude;
+	double headingMagnetic;
+	double headingTrue;
+	double indicatedAirspeed;
+	double groundSpeed;
+	double onGround;
+	double simulationTime;
+	char title[256];		// aircraft title, UTF-8
 };
 
 #pragma pack(pop)
 
-// Last known position, shared between the window (SimConnect) and the HTTP server
+// Last known aircraft data, shared between the window (SimConnect) and the HTTP server
 struct PositionState
 {
 	bool connected = false;
 	bool valid = false;
 	double latitude = 0.0;
 	double longitude = 0.0;
+	double altitude = 0.0;
+	double heading = 0.0;
+	double headingTrue = 0.0;
+	double indicatedAirspeed = 0.0;
+	double groundSpeed = 0.0;
+	bool onGround = true;
+	double flightTime = 0.0;
+	double realTime = 0.0;
 	long long timestamp = 0;
+	std::string aircraft;	// UTF-8
 };
+
+// Flight time tracking, only used from the window thread
+bool g_FlightTracking = false;
+bool g_WasOnGround = true;
+double g_TakeoffSimTime = 0.0;
+double g_LastSimTime = 0.0;
+ULONGLONG g_LastTickMs = 0;
+double g_FlightTime = 0.0;
+double g_RealTime = 0.0;
+
+// Time airborne since the last takeoff. After landing the last values are kept until the next takeoff.
+// If the app connects while already flying, it counts from that moment.
+//  - g_FlightTime: simulator time, so it runs faster with simulation rate.
+//  - g_RealTime: wall-clock time, not affected by simulation rate. Like g_FlightTime, it stops while paused.
+void UpdateFlightTime(bool onGround, double simTime, ULONGLONG nowMs)
+{
+	bool restarted = false;
+
+	// First reading, or the simulation time went back (a new flight was loaded)
+	if (!g_FlightTracking || simTime < g_LastSimTime)
+	{
+		g_FlightTracking = true;
+		restarted = true;
+	}
+	else if (g_WasOnGround && !onGround)
+	{
+		// Takeoff
+		restarted = true;
+	}
+
+	if (restarted)
+	{
+		g_FlightTime = 0.0;
+		g_RealTime = 0.0;
+		g_TakeoffSimTime = simTime;
+	}
+	else if (!onGround && !g_WasOnGround && simTime > g_LastSimTime)
+	{
+		// Still airborne and the simulation is running (not paused)
+		g_RealTime += (nowMs - g_LastTickMs) / 1000.0;
+	}
+
+	if (!onGround)
+		g_FlightTime = simTime - g_TakeoffSimTime;
+
+	g_WasOnGround = onGround;
+	g_LastSimTime = simTime;
+	g_LastTickMs = nowMs;
+}
+
+// hh:mm:ss
+std::string FormatFlightTimeA(double seconds)
+{
+	long long total = (long long)seconds;
+	char text[32] = "";
+	sprintf_s(text, "%02lld:%02lld:%02lld", total / 3600, (total / 60) % 60, total % 60);
+	return text;
+}
+
+std::wstring FormatFlightTime(double seconds)
+{
+	std::string text = FormatFlightTimeA(seconds);
+	return std::wstring(text.begin(), text.end());
+}
 
 std::mutex g_StateMutex;
 PositionState g_State;
@@ -134,16 +229,46 @@ void UpdateUi()
 
 	SetWindowTextW(g_hStatus, s.connected ? L"Connected to the simulator" : L"Not connected");
 
+	// Aircraft model selected in the simulator
+	std::wstring aircraft = L"No aircraft";
+	if (s.valid && !s.aircraft.empty())
+	{
+		int len = MultiByteToWideChar(CP_UTF8, 0, s.aircraft.c_str(), (int)s.aircraft.size(), NULL, 0);
+		aircraft.assign(len, L'\0');
+		MultiByteToWideChar(CP_UTF8, 0, s.aircraft.c_str(), (int)s.aircraft.size(), &aircraft[0], len);
+	}
+	wchar_t current[512] = L"";
+	GetWindowTextW(g_hAircraft, current, _countof(current));
+	if (aircraft != current)
+		SetWindowTextW(g_hAircraft, aircraft.c_str());
+
 	if (s.valid)
 	{
 		wchar_t coords[128] = L"";
 		swprintf_s(coords, L"Latitude: %.6f    Longitude: %.6f", s.latitude, s.longitude);
 		SetWindowTextW(g_hCoords, coords);
+
+		wchar_t attitude[128] = L"";
+		swprintf_s(attitude, L"Heading: %03.0f°    Altitude: %.0f ft", s.heading, s.altitude);
+		SetWindowTextW(g_hAttitude, attitude);
+
+		wchar_t speeds[128] = L"";
+		swprintf_s(speeds, L"IAS: %.0f kt    GS: %.0f kt", s.indicatedAirspeed, s.groundSpeed);
+		SetWindowTextW(g_hSpeeds, speeds);
+
+		wchar_t times[128] = L"";
+		swprintf_s(times, L"Flight time: %s    Real time: %s",
+			FormatFlightTime(s.flightTime).c_str(), FormatFlightTime(s.realTime).c_str());
+		SetWindowTextW(g_hTimes, times);
+
 		SetWindowTextW(g_hMapLink, L"<a>Open in Google Maps</a>");
 	}
 	else
 	{
 		SetWindowTextW(g_hCoords, L"Latitude: -    Longitude: -");
+		SetWindowTextW(g_hAttitude, L"Heading: -    Altitude: -");
+		SetWindowTextW(g_hSpeeds, L"IAS: -    GS: -");
+		SetWindowTextW(g_hTimes, L"Flight time: -    Real time: -");
 		SetWindowTextW(g_hMapLink, L"Open in Google Maps");
 	}
 
@@ -237,6 +362,8 @@ void ShowTrayMenu()
 
 void SetDisconnected()
 {
+	NavData_OnDisconnected();
+
 	if (hSimConnect != NULL)
 	{
 		SimConnect_Close(hSimConnect);
@@ -256,6 +383,10 @@ void SetDisconnected()
 
 void CALLBACK MySignalProc(SIMCONNECT_RECV* pData, DWORD cbData, void* pContext)
 {
+	// Answers to the navigation data requests (waypoints, airways, procedures)
+	if (NavData_OnSimConnectMessage(pData, cbData))
+		return;
+
 	switch (pData->dwID)
 	{
 	case SIMCONNECT_RECV_ID_SIMOBJECT_DATA:
@@ -264,14 +395,25 @@ void CALLBACK MySignalProc(SIMCONNECT_RECV* pData, DWORD cbData, void* pContext)
 
 		if (pObjData->dwRequestID == DATA_REQUEST_POSITION)
 		{
-			sPosition* pos = (sPosition*)&pObjData->dwData;
+			sAircraftData* data = (sAircraftData*)&pObjData->dwData;
+			bool onGround = data->onGround != 0.0;
+			UpdateFlightTime(onGround, data->simulationTime, GetTickCount64());
 
 			{
 				std::lock_guard<std::mutex> lock(g_StateMutex);
 				g_State.valid = true;
-				g_State.latitude = pos->latitude;
-				g_State.longitude = pos->longitude;
+				g_State.latitude = data->latitude;
+				g_State.longitude = data->longitude;
+				g_State.altitude = data->altitude;
+				g_State.heading = data->headingMagnetic;
+				g_State.headingTrue = data->headingTrue;
+				g_State.indicatedAirspeed = data->indicatedAirspeed;
+				g_State.groundSpeed = data->groundSpeed;
+				g_State.onGround = onGround;
+				g_State.flightTime = g_FlightTime;
+				g_State.realTime = g_RealTime;
 				g_State.timestamp = (long long)time(nullptr);
+				g_State.aircraft.assign(data->title, strnlen(data->title, sizeof(data->title)));
 			}
 			UpdateUi();
 		}
@@ -305,6 +447,19 @@ bool ConnectToSim()
 
 	hr = SimConnect_AddToDataDefinition(hSimConnect, DATA_DEF_POSITION, "PLANE LATITUDE", "degrees");
 	hr = SimConnect_AddToDataDefinition(hSimConnect, DATA_DEF_POSITION, "PLANE LONGITUDE", "degrees");
+	hr = SimConnect_AddToDataDefinition(hSimConnect, DATA_DEF_POSITION, "PLANE ALTITUDE", "feet");
+	hr = SimConnect_AddToDataDefinition(hSimConnect, DATA_DEF_POSITION, "PLANE HEADING DEGREES MAGNETIC", "degrees");
+	hr = SimConnect_AddToDataDefinition(hSimConnect, DATA_DEF_POSITION, "PLANE HEADING DEGREES TRUE", "degrees");
+	hr = SimConnect_AddToDataDefinition(hSimConnect, DATA_DEF_POSITION, "AIRSPEED INDICATED", "knots");
+	hr = SimConnect_AddToDataDefinition(hSimConnect, DATA_DEF_POSITION, "GROUND VELOCITY", "knots");
+	hr = SimConnect_AddToDataDefinition(hSimConnect, DATA_DEF_POSITION, "SIM ON GROUND", "bool");
+	hr = SimConnect_AddToDataDefinition(hSimConnect, DATA_DEF_POSITION, "SIMULATION TIME", "seconds");
+	hr = SimConnect_AddToDataDefinition(hSimConnect, DATA_DEF_POSITION, "TITLE", NULL, SIMCONNECT_DATATYPE_STRING256);
+
+	NavData_OnConnected(hSimConnect);
+
+	// A new connection starts a new flight time count
+	g_FlightTracking = false;
 
 	{
 		std::lock_guard<std::mutex> lock(g_StateMutex);
@@ -337,10 +492,51 @@ std::string BuildPositionJson()
 {
 	PositionState s = GetState();
 
-	char json[256] = "";
-	sprintf_s(json, "{\"connected\":%s,\"valid\":%s,\"latitude\":%.8f,\"longitude\":%.8f,\"timestamp\":%lld}",
-		s.connected ? "true" : "false", s.valid ? "true" : "false", s.latitude, s.longitude, s.timestamp);
-	return json;
+	std::string flightTimeText = FormatFlightTimeA(s.flightTime);
+	std::string realTimeText = FormatFlightTimeA(s.realTime);
+
+	// Aircraft model as a JSON string (UTF-8, escaped), or null without data
+	std::string aircraft = "null";
+	if (s.valid && !s.aircraft.empty())
+	{
+		aircraft = "\"";
+		for (unsigned char c : s.aircraft)
+		{
+			if (c == '"' || c == '\\')
+			{
+				aircraft += '\\';
+				aircraft += (char)c;
+			}
+			else if (c < 0x20)
+			{
+				char esc[8];
+				sprintf_s(esc, "\\u%04x", c);
+				aircraft += esc;
+			}
+			else
+			{
+				aircraft += (char)c;
+			}
+		}
+		aircraft += "\"";
+	}
+
+	char json[768] = "";
+	sprintf_s(json,
+		"\"latitude\":%.8f,\"longitude\":%.8f,"
+		"\"altitude\":%.1f,\"heading\":%.1f,\"headingTrue\":%.1f,"
+		"\"indicatedAirspeed\":%.1f,\"groundSpeed\":%.1f,\"onGround\":%s,"
+		"\"flightTime\":%lld,\"flightTimeText\":\"%s\","
+		"\"realTime\":%lld,\"realTimeText\":\"%s\",\"timestamp\":%lld}",
+		s.latitude, s.longitude,
+		s.altitude, s.heading, s.headingTrue,
+		s.indicatedAirspeed, s.groundSpeed, s.onGround ? "true" : "false",
+		(long long)s.flightTime, flightTimeText.c_str(),
+		(long long)s.realTime, realTimeText.c_str(), s.timestamp);
+
+	return std::string("{\"connected\":") + (s.connected ? "true" : "false") +
+		",\"valid\":" + (s.valid ? "true" : "false") +
+		",\"aircraft\":" + aircraft + "," + json;
 }
 
 void SendResponse(SOCKET client, const char* status, const char* contentType, const std::string& body)
@@ -358,6 +554,8 @@ void SendResponse(SOCKET client, const char* status, const char* contentType, co
 	send(client, response.c_str(), (int)response.size(), 0);
 }
 
+std::atomic<int> g_ActiveClients(0);
+
 void HandleClient(SOCKET client)
 {
 	char buffer[4096] = "";
@@ -373,8 +571,15 @@ void HandleClient(SOCKET client)
 		size_t sp2 = firstLine.find(' ', sp1 + 1);
 		std::string method = firstLine.substr(0, sp1);
 		std::string path = (sp1 != std::string::npos) ? firstLine.substr(sp1 + 1, sp2 - sp1 - 1) : "";
-		path = path.substr(0, path.find('?'));
+		std::string query;
+		size_t question = path.find('?');
+		if (question != std::string::npos)
+		{
+			query = path.substr(question + 1);
+			path = path.substr(0, question);
+		}
 
+		std::string navStatus, navBody;
 		if (method == "OPTIONS")
 		{
 			SendResponse(client, "204 No Content", "text/plain", "");
@@ -382,6 +587,10 @@ void HandleClient(SOCKET client)
 		else if (method == "GET" && (path == "/api/position" || path == "/api/position/"))
 		{
 			SendResponse(client, "200 OK", "application/json; charset=utf-8", BuildPositionJson());
+		}
+		else if (method == "GET" && NavData_HandleHttp(path, query, navStatus, navBody))
+		{
+			SendResponse(client, navStatus.c_str(), "application/json; charset=utf-8", navBody);
 		}
 		else
 		{
@@ -408,8 +617,23 @@ void HttpServerLoop(SOCKET listenSocket)
 
 		DWORD timeout = 2000;
 		setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
-		HandleClient(client);
+
+		// Each client on its own thread: navigation data requests can take a while
+		// and must not hold up /api/position
+		g_ActiveClients++;
+		std::thread([client]()
+		{
+			HandleClient(client);
+			g_ActiveClients--;
+		}).detach();
 	}
+}
+
+// Waits a little for clients that are still being answered (used when quitting)
+void WaitForClients()
+{
+	for (int i = 0; i < 50 && g_ActiveClients > 0; ++i)
+		Sleep(100);
 }
 
 SOCKET StartHttpServer(unsigned short port)
@@ -492,18 +716,7 @@ void SavePort(unsigned short port)
 #pragma region Window
 
 unsigned short g_Port = 8080;
-HWND g_hApi = NULL;
 HWND g_hPortEdit = NULL;
-
-void UpdateApiLabel()
-{
-	wchar_t api[128] = L"";
-	if (g_ListenSocket != INVALID_SOCKET)
-		swprintf_s(api, L"API: http://localhost:%u/api/position", g_ListenPort);
-	else
-		swprintf_s(api, L"API stopped: could not open port %u", g_Port);
-	SetWindowTextW(g_hApi, api);
-}
 
 void StartHttpOrWarn()
 {
@@ -513,7 +726,6 @@ void StartHttpOrWarn()
 		swprintf_s(error, L"Could not open port %u. Another application may be using it.", g_Port);
 		MessageBoxW(g_hWnd, error, APP_NAME, MB_ICONERROR);
 	}
-	UpdateApiLabel();
 }
 
 void ApplyPort()
@@ -555,8 +767,6 @@ void ApplyPort()
 			g_Port = (unsigned short)port;
 		}
 	}
-
-	UpdateApiLabel();
 }
 
 HWND CreateLabel(HWND parent, int id, const wchar_t* text, int x, int y, int w, int h, HFONT font)
@@ -575,34 +785,54 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
 		g_hWnd = hWnd;
 
+		// The aircraft position is used to choose between waypoints with the same name
+		NavData_Setup(hWnd, [](double& latitude, double& longitude)
+		{
+			PositionState s = GetState();
+			latitude = s.latitude;
+			longitude = s.longitude;
+			return s.valid;
+		});
+
 		NONCLIENTMETRICSW ncm = { sizeof(ncm) };
 		SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
 		ncm.lfMessageFont.lfHeight = -16;
 		g_hFont = CreateFontIndirectW(&ncm.lfMessageFont);
 		ncm.lfMessageFont.lfWeight = FW_BOLD;
 		g_hBoldFont = CreateFontIndirectW(&ncm.lfMessageFont);
+		ncm.lfMessageFont.lfHeight = -24;
+		g_hTitleFont = CreateFontIndirectW(&ncm.lfMessageFont);
 
-		g_hStatus = CreateLabel(hWnd, IDC_STATUS, L"", 20, 20, 400, 24, g_hBoldFont);
-		g_hCoords = CreateLabel(hWnd, IDC_COORDS, L"", 20, 56, 400, 24, g_hFont);
+		// Aircraft model: larger and in its own color; long names end with "..."
+		g_hAircraft = CreateLabel(hWnd, IDC_AIRCRAFT, L"", 20, 16, 440, 32, g_hTitleFont);
+		SetWindowLongW(g_hAircraft, GWL_STYLE, GetWindowLongW(g_hAircraft, GWL_STYLE) | SS_ENDELLIPSIS | SS_NOPREFIX);
+
+		g_hStatus = CreateLabel(hWnd, IDC_STATUS, L"", 20, 60, 400, 24, g_hBoldFont);
+		g_hCoords = CreateLabel(hWnd, IDC_COORDS, L"", 20, 96, 440, 24, g_hFont);
+		g_hAttitude = CreateLabel(hWnd, IDC_ATTITUDE, L"", 20, 124, 440, 24, g_hFont);
+		g_hSpeeds = CreateLabel(hWnd, IDC_SPEEDS, L"", 20, 152, 440, 24, g_hFont);
+		g_hTimes = CreateLabel(hWnd, IDC_TIMES, L"", 20, 180, 440, 24, g_hFont);
 
 		g_hMapLink = CreateWindowExW(0, WC_LINK, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-			20, 88, 400, 24, hWnd, (HMENU)(INT_PTR)IDC_MAPLINK, GetModuleHandleW(NULL), NULL);
+			20, 212, 400, 24, hWnd, (HMENU)(INT_PTR)IDC_MAPLINK, GetModuleHandleW(NULL), NULL);
 		SendMessageW(g_hMapLink, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 
-		g_hApi = CreateLabel(hWnd, IDC_API, L"", 20, 128, 400, 24, g_hFont);
-
-		CreateLabel(hWnd, IDC_PORTLABEL, L"Port:", 20, 168, 60, 24, g_hFont);
+		CreateLabel(hWnd, IDC_PORTLABEL, L"Port:", 20, 256, 60, 24, g_hFont);
 
 		wchar_t port[16] = L"";
 		swprintf_s(port, L"%u", g_Port);
 		g_hPortEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", port, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
-			84, 165, 80, 28, hWnd, (HMENU)(INT_PTR)IDC_PORTEDIT, GetModuleHandleW(NULL), NULL);
+			84, 253, 80, 28, hWnd, (HMENU)(INT_PTR)IDC_PORTEDIT, GetModuleHandleW(NULL), NULL);
 		SendMessageW(g_hPortEdit, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 		SendMessageW(g_hPortEdit, EM_SETLIMITTEXT, 5, 0);
 
 		HWND hApply = CreateWindowExW(0, L"BUTTON", L"Apply", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-			176, 164, 100, 30, hWnd, (HMENU)(INT_PTR)IDC_APPLYPORT, GetModuleHandleW(NULL), NULL);
+			176, 252, 100, 30, hWnd, (HMENU)(INT_PTR)IDC_APPLYPORT, GetModuleHandleW(NULL), NULL);
 		SendMessageW(hApply, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+
+		HWND hQuit = CreateWindowExW(0, L"BUTTON", L"Quit", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+			360, 252, 100, 30, hWnd, (HMENU)(INT_PTR)IDC_QUIT, GetModuleHandleW(NULL), NULL);
+		SendMessageW(hQuit, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 
 		UpdateUi();
 
@@ -610,6 +840,13 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 		{
 			SetTimer(hWnd, TIMER_RECONNECT, RECONNECT_INTERVAL_MS, NULL);
 		}
+	}
+	return 0;
+
+	case WM_USER_NAVDATA:
+	{
+		// Navigation data request from the HTTP server
+		NavData_OnJobMessage(lParam);
 	}
 	return 0;
 
@@ -628,6 +865,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 		{
 			// Request the user's aircraft position every second
 			RequestPosition();
+			NavData_OnTimer();
 		}
 		else if (wParam == TIMER_RECONNECT)
 		{
@@ -648,6 +886,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 			RestoreFromTray();
 			break;
 		case ID_TRAY_EXIT:
+		case IDC_QUIT:
 			DestroyWindow(hWnd);
 			break;
 		}
@@ -656,7 +895,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 	case WM_CLOSE:
 	{
-		// The title bar X sends the window to the tray; "Exit" in the tray icon menu quits the app
+		// The title bar X sends the window to the tray; the Quit button or "Exit" in the tray icon menu quits the app
 		MinimizeToTray();
 	}
 	return 0;
@@ -694,6 +933,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 		{
 			SetTextColor(hdc, GetState().connected ? RGB(0, 150, 0) : RGB(200, 0, 0));
 		}
+		else if ((HWND)lParam == g_hAircraft)
+		{
+			SetTextColor(hdc, RGB(0, 84, 166));	// blue
+		}
 		return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
 	}
 
@@ -701,6 +944,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 	{
 		KillTimer(hWnd, TIMER_POLL);
 		KillTimer(hWnd, TIMER_RECONNECT);
+		NavData_OnDisconnected();
 		if (hSimConnect != NULL)
 		{
 			SimConnect_Close(hSimConnect);
@@ -715,6 +959,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 		}
 		DeleteObject(g_hFont);
 		DeleteObject(g_hBoldFont);
+		DeleteObject(g_hTitleFont);
 		PostQuitMessage(0);
 	}
 	return 0;
@@ -764,7 +1009,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
 	wc.lpszClassName = L"FlyMeToTheSkiesWindow";
 	RegisterClassExW(&wc);
 
-	RECT rc = { 0, 0, 440, 212 };
+	RECT rc = { 0, 0, 480, 300 };
 	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 	AdjustWindowRect(&rc, style, FALSE);
 
@@ -788,6 +1033,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
 	}
 
 	StopHttp();
+	WaitForClients();
 	WSACleanup();
 	return 0;
 }
