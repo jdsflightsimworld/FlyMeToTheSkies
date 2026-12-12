@@ -43,6 +43,8 @@ HANDLE  hSimConnect = NULL;
 
 SIMCONNECT_DATA_DEFINITION_ID	DATA_DEF_POSITION = 1000;
 SIMCONNECT_DATA_REQUEST_ID		DATA_REQUEST_POSITION = 100;
+SIMCONNECT_DATA_REQUEST_ID		REQUEST_SIM_STATE = 101;
+SIMCONNECT_CLIENT_EVENT_ID		EVENT_SIM_STATE = 1;
 
 const UINT WM_USER_SIMCONNECT = WM_USER + 1;
 const UINT WM_USER_TRAY = WM_USER + 2;
@@ -131,6 +133,16 @@ double g_LastSimTime = 0.0;
 ULONGLONG g_LastTickMs = 0;
 double g_FlightTime = 0.0;
 double g_RealTime = 0.0;
+
+// True while a flight is loaded ("Sim" system state). In the main menu or a loading screen
+// the simulator still answers the position requests, with meaningless values.
+bool g_SimRunning = false;
+
+// MSFS 2024 keeps "Sim" at 1 in the main menu, where the user's aircraft sits at latitude 0, longitude 90
+bool IsMenuPosition(double latitude, double longitude)
+{
+	return fabs(latitude) < 1e-4 && fabs(longitude - 90.0) < 1e-3;
+}
 
 // Time airborne since the last takeoff. After landing the last values are kept until the next takeoff.
 // If the app connects while already flying, it counts from that moment.
@@ -227,7 +239,7 @@ void UpdateUi()
 {
 	PositionState s = GetState();
 
-	SetWindowTextW(g_hStatus, s.connected ? L"Connected to the simulator" : L"Not connected");
+	SetWindowTextW(g_hStatus, !s.connected ? L"Not connected" : s.valid ? L"Connected to the simulator" : L"Connected, no flight loaded");
 
 	// Aircraft model selected in the simulator
 	std::wstring aircraft = L"No aircraft";
@@ -301,7 +313,7 @@ void FillTrayData(NOTIFYICONDATAW& nid)
 	if (s.valid)
 		swprintf_s(nid.szTip, L"%s\n%.6f, %.6f", APP_NAME, s.latitude, s.longitude);
 	else
-		swprintf_s(nid.szTip, L"%s\n%s", APP_NAME, s.connected ? L"Connected" : L"Not connected");
+		swprintf_s(nid.szTip, L"%s\n%s", APP_NAME, s.connected ? L"Connected, no flight loaded" : L"Not connected");
 }
 
 void UpdateTrayTip()
@@ -381,6 +393,19 @@ void SetDisconnected()
 	UpdateUi();
 }
 
+// No flight loaded: the position is not trusted, and the next flight starts a new flight time count
+void SetNoFlight()
+{
+	g_FlightTracking = false;
+
+	{
+		std::lock_guard<std::mutex> lock(g_StateMutex);
+		g_State.valid = false;
+		g_State.aircraft.clear();
+	}
+	UpdateUi();
+}
+
 void CALLBACK MySignalProc(SIMCONNECT_RECV* pData, DWORD cbData, void* pContext)
 {
 	// Answers to the navigation data requests (waypoints, airways, procedures)
@@ -396,6 +421,12 @@ void CALLBACK MySignalProc(SIMCONNECT_RECV* pData, DWORD cbData, void* pContext)
 		if (pObjData->dwRequestID == DATA_REQUEST_POSITION)
 		{
 			sAircraftData* data = (sAircraftData*)&pObjData->dwData;
+			if (!g_SimRunning || IsMenuPosition(data->latitude, data->longitude))
+			{
+				SetNoFlight();
+				break;
+			}
+
 			bool onGround = data->onGround != 0.0;
 			UpdateFlightTime(onGround, data->simulationTime, GetTickCount64());
 
@@ -416,6 +447,32 @@ void CALLBACK MySignalProc(SIMCONNECT_RECV* pData, DWORD cbData, void* pContext)
 				g_State.aircraft.assign(data->title, strnlen(data->title, sizeof(data->title)));
 			}
 			UpdateUi();
+		}
+	}
+	break;
+
+	case SIMCONNECT_RECV_ID_SYSTEM_STATE:
+	{
+		// Initial "Sim" state, requested on connection: 1 while a flight is loaded
+		SIMCONNECT_RECV_SYSTEM_STATE* pState = (SIMCONNECT_RECV_SYSTEM_STATE*)pData;
+		if (pState->dwRequestID == REQUEST_SIM_STATE)
+		{
+			g_SimRunning = pState->dwInteger != 0;
+			if (!g_SimRunning)
+				SetNoFlight();
+		}
+	}
+	break;
+
+	case SIMCONNECT_RECV_ID_EVENT:
+	{
+		// "Sim" system event: 1 = SimStart (flight loaded), 0 = SimStop (back to the menu)
+		SIMCONNECT_RECV_EVENT* pEvent = (SIMCONNECT_RECV_EVENT*)pData;
+		if (pEvent->uEventID == EVENT_SIM_STATE)
+		{
+			g_SimRunning = pEvent->dwData != 0;
+			if (!g_SimRunning)
+				SetNoFlight();
 		}
 	}
 	break;
@@ -455,6 +512,11 @@ bool ConnectToSim()
 	hr = SimConnect_AddToDataDefinition(hSimConnect, DATA_DEF_POSITION, "SIM ON GROUND", "bool");
 	hr = SimConnect_AddToDataDefinition(hSimConnect, DATA_DEF_POSITION, "SIMULATION TIME", "seconds");
 	hr = SimConnect_AddToDataDefinition(hSimConnect, DATA_DEF_POSITION, "TITLE", NULL, SIMCONNECT_DATATYPE_STRING256);
+
+	// Whether a flight is loaded: current state now, then SimStart / SimStop events
+	g_SimRunning = false;
+	hr = SimConnect_SubscribeToSystemEvent(hSimConnect, EVENT_SIM_STATE, "Sim");
+	hr = SimConnect_RequestSystemState(hSimConnect, REQUEST_SIM_STATE, "Sim");
 
 	NavData_OnConnected(hSimConnect);
 
